@@ -61,6 +61,7 @@ def test_matches_nvidia_per_row(capacity: int, prompt: int, steps: int):
         k = torch.randn(S, H, 1, D, dtype=torch.float64)
         v = torch.randn(S, H, 1, D, dtype=torch.float64)
         ours.write(rows, k, v)
+        ours.reencode(rows)
         got_pos = ours.positions(rows)
         for s in range(S):
             want = refs[s].complete(k[s:s + 1], v[s:s + 1])
@@ -86,12 +87,14 @@ def test_attention_matches_moshi_mask():
         q = torch.randn(1, H, 1, D, dtype=torch.float64)
         res = ref.complete(k, v)
         ours.write(torch.tensor([0]), k, v)
+        ours.reencode(torch.tensor([0]))
         pos_q = P + step
         delta = pos_q - res.positions.view(1, -1)
         mask = (res.positions.view(1, -1) >= 0) & (delta >= 0) & (delta < C)
         want = torch.nn.functional.scaled_dot_product_attention(q, res.keys, res.values, attn_mask=mask)
         got = ours.attend(torch.tensor([0]), q, context=C)
         assert torch.allclose(got, want), step
+        assert torch.allclose(ours.attend_all(q, context=C), want), step
 
 
 if __name__ == "__main__":

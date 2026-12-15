@@ -96,12 +96,23 @@ class PinnedRing:
         self.cache[0][r, :, idx] = k.permute(0, 2, 1, 3)
         self.cache[1][r, :, idx] = v.permute(0, 2, 1, 3)
         self.end[rows] += T
-        # Re-encode the pinned prefix right before the oldest ring entry (no-op while n == 0 or before the wrap).
+
+    def reencode(self, rows: torch.Tensor, width: int | None = None) -> None:
+        """Re-encode the pinned prefix of ``rows`` right before their oldest ring entry (NVIDIA's per-step move).
+
+        Only rows that have wrapped need it (the shift is 0 before), and only their first ``width`` slots (at
+        least their pinned count); NVIDIA re-encodes all ``max_pinned`` slots of its single row every step.
+        """
+        width = self.max_pinned if width is None else min(width, self.max_pinned)
+        if rows.numel() == 0 or width <= 0:
+            return
+        R = rows.numel()
+        n = self.pinned_n[rows]
         shift = torch.clamp(self.end[rows] - self.capacity, min=0)
-        head = self.cache[0][rows, :, : self.max_pinned]                          # [R, H, P, D] (copy)
-        rotated = rotate_rope_keys(self.pinned_keys[rows], shift, self.max_period)
-        keep = (self._pin_slots.view(1, -1) < n.view(-1, 1)).view(R, 1, -1, 1)
-        self.cache[0][rows, :, : self.max_pinned] = torch.where(keep, rotated, head)
+        head = self.cache[0][rows, :, :width]                                     # [R, H, W, D]
+        rotated = rotate_rope_keys(self.pinned_keys[rows, :, :width], shift, self.max_period)
+        keep = (self._pin_slots[:width].view(1, -1) < n.view(-1, 1)).view(R, 1, -1, 1)
+        self.cache[0][rows, :, :width] = torch.where(keep, rotated, head)
 
     def positions(self, rows: torch.Tensor) -> torch.Tensor:
         """``[R, C]`` absolute position of every cache slot (-1 = empty), as moshi's ``complete`` returns them."""
@@ -120,6 +131,23 @@ class PinnedRing:
         ring_pos = torch.where((all_slots >= n) & (rel >= 0), n + rel, torch.full_like(rel, -1))
         pinned_pos = torch.where(all_slots < n, all_slots + shift, ring_pos)
         return torch.where(n > 0, pinned_pos, legacy)
+
+    def attend_all(self, q: torch.Tensor, context: int, scale: float | None = None) -> torch.Tensor:
+        """One-frame attention for every slot at once (``q``: ``[S, H, 1, D]``), straight on the ring storage.
+
+        No gather copy of the rings. Slots with nothing written are fully masked; their output is undefined and
+        must be ignored by the caller.
+        """
+        S = q.shape[0]
+        pos_k = self.positions_all().view(S, 1, 1, -1)
+        pos_q = (self.end - 1).view(S, 1, 1, 1)
+        delta = pos_q - pos_k
+        mask = (pos_k >= 0) & (delta >= 0) & (delta < context)
+        return torch.nn.functional.scaled_dot_product_attention(q, self.cache[0], self.cache[1], attn_mask=mask,
+                                                                scale=scale)
+
+    def positions_all(self) -> torch.Tensor:
+        return self.positions(torch.arange(self.end.numel(), device=self.end.device))
 
     def attend(self, rows: torch.Tensor, q: torch.Tensor, context: int, scale: float | None = None) -> torch.Tensor:
         """Attention of ``q`` (``[R, H, T, D]``, the last ``T`` frames written to each row) over the rows' caches."""
@@ -181,6 +209,7 @@ class PinnedAttention:
         self.plan: StepPlan | None = None
         self.device = device
         self._end = [0] * self.slots           # host mirror of frames written per slot (no device sync)
+        self._pinned = [0] * self.slots        # host mirror of pinned frames per slot
         self._pending_pin: dict[int, int] = {}  # slot -> prompt frames to pin once written
         logger.info("PersonaPlex pinned attention: context=%s max_pinned=%s slots=%s layers=%s (%.1f GiB)",
                     self.context, self.max_pinned, self.slots, num_layers,
@@ -206,6 +235,7 @@ class PinnedAttention:
                 for ring in self.rings:
                     ring.reset(slot)
                 self._end[slot] = 0
+                self._pinned[slot] = 0
                 self._pending_pin.pop(slot, None)
                 if 0 < pin <= self.max_pinned:
                     self._pending_pin[slot] = pin
@@ -219,6 +249,11 @@ class PinnedAttention:
                 logger.warning("PersonaPlex multi-frame append wraps the ring (slot %s, %s + %s > %s)",
                                slot, self._end[slot], count, self.context)
         self.plan = StepPlan([(s, o, c) for s, o, c, _, _ in segments], self.device) if segments else None
+        if self.plan is not None:
+            # Decode rows whose ring has wrapped (after this step's frame) and that have a pinned prompt.
+            wrapped = [s for s, _, _ in self.plan.decode if self._pinned[s] and self._end[s] + 1 > self.context]
+            self.plan.wrapped_slots = torch.tensor(wrapped, device=self.device, dtype=torch.long)
+            self.plan.wrapped_width = max((self._pinned[s] for s in wrapped), default=0)
 
     def end_step(self) -> None:
         """After the forward: advance the host mirror and pin prompts that are now fully written."""
@@ -234,6 +269,7 @@ class PinnedAttention:
                 if self._end[slot] <= self.context:
                     for ring in self.rings:
                         ring.pin(slot, n)
+                    self._pinned[slot] = n
                     logger.info("PersonaPlex pinned %s prompt frames (slot %s, live window %s)",
                                 n, slot, self.context - n)
                 del self._pending_pin[slot]
@@ -242,6 +278,7 @@ class PinnedAttention:
         for ring in self.rings:
             ring.reset(slot)
         self._end[slot] = 0
+        self._pinned[slot] = 0
         self._pending_pin.pop(slot, None)
 
     # ---- per layer, inside the forward ----
@@ -259,8 +296,12 @@ class PinnedAttention:
             kd = k.index_select(0, idx).view(-1, H, 1, D)
             vd = v.index_select(0, idx).view(-1, H, 1, D)
             ring.write(rows, kd, vd)
-            o = ring.attend(rows, qd, self.context)
-            out.index_copy_(0, idx, o.reshape(-1, H * D))
+            if plan.wrapped_slots.numel():
+                ring.reencode(plan.wrapped_slots, plan.wrapped_width)
+            q_all = q.new_zeros((self.slots, H, 1, D))
+            q_all.index_copy_(0, rows, qd)
+            o = ring.attend_all(q_all, self.context)
+            out.index_copy_(0, idx, o.index_select(0, rows).reshape(-1, H * D))
         for slot, first, count in plan.multi:
             sl = slice(first, first + count)
             rows = torch.tensor([slot], device=q.device)
