@@ -43,7 +43,7 @@ _FRAME_SAMPLES = FRAME_SIZE
 # voice, and complete voice + persona prefill embeddings per (voice, persona).
 logger = init_logger(__name__)
 _VOICE_EMBEDDINGS_CACHE_SIZE = 16
-# Frames of history kept per session for sliding-window rebuilds (see plugin.window_plan).
+# Frames of history kept per session, replayed after a client prompt swap (x.context; see plugin._plan_context_swap).
 HISTORY_FRAMES = int(os.environ.get("PERSONAPLEX_HISTORY_FRAMES", "2048"))
 _PREFILL_EMBEDS_CACHE_SIZE = 64
 
@@ -448,7 +448,7 @@ class PersonaPlexStage0DuplexRuntime:
         rebuild = int(duplex.get("personaplex_rebuild") or 0) if not first_append else 0
         device, dtype = self._model_device_dtype()
         if rebuild or (note and not first_append):
-            # Window rebuild (the scheduler replaced this request's prompt) and/or a note:
+            # Prompt swap (the scheduler replaced this request's prompt) and/or a note:
             # start prompt + the last frames replayed + note frames + this frame.
             parts = []
             if rebuild:
@@ -880,7 +880,7 @@ class PersonaPlexStage0DuplexRuntime:
         self._teacher_tokens = self._silence.repeat(rows, 2)
         self._teacher_provided = torch.zeros((rows, 16), dtype=torch.bool, device=device)
         self._live_provided = torch.tensor([False] * 8 + [True] * 8, dtype=torch.bool, device=device)
-        # Per-slot ring of committed frames (text, effective agent, user), for window rebuilds.
+        # Per-slot ring of committed frames (text, effective agent, user), replayed after a prompt swap.
         self._hist_text = torch.full((rows, HISTORY_FRAMES), ZERO_TEXT_TOKEN, dtype=torch.long, device=device)
         self._hist_agent = self._silence.repeat(rows, HISTORY_FRAMES, 1)
         self._hist_user = self._sine.repeat(rows, HISTORY_FRAMES, 1)

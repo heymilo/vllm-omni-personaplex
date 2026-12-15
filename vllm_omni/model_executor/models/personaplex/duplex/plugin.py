@@ -49,7 +49,7 @@ from vllm_omni.model_executor.models.personaplex.duplex.report import (
     client_events as report_client_events,
 )
 from vllm_omni.model_executor.models.personaplex.duplex.report import is_interesting, report_rows
-from vllm_omni.model_executor.models.personaplex.duplex.steering import note_tokens, parse_command, window_plan
+from vllm_omni.model_executor.models.personaplex.duplex.steering import note_tokens, parse_command
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -81,8 +81,8 @@ def _describe(value: object) -> str:
     if isinstance(value, (list, tuple)):
         return f"{type(value).__name__}[{len(value)}]" + (f"<{_describe(value[0])}>" if value else "")
     return type(value).__name__
-#: Live frames kept when a session's window is rebuilt (0 disables: the call ends at max_model_len).
-WINDOW_KEEP_FRAMES = int(os.environ.get("PERSONAPLEX_WINDOW_KEEP_FRAMES", "1500"))
+#: Frames of the call an ``x.context`` prompt swap replays after the new prompt, unless the command says otherwise.
+CONTEXT_REPLAY_FRAMES = 1500
 
 
 def text_sampling(extra_body: object) -> dict[str, float]:
@@ -147,8 +147,6 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         # The prefill length depends only on (model, voice, persona); the
         # voice bundle and tokenizer are read once per distinct triple.
         self._prefill_slots: dict[tuple[str, str, str], int] = {}
-        # Request prompt length per (session, epoch), for window rebuilds; bounded, oldest dropped.
-        self._prompt_lens: OrderedDict[tuple[str, int], int] = OrderedDict()
         # Last frame reported to the client per Stage 0 request (reports can repeat on cumulative outputs).
         self._reported: OrderedDict[str, int] = OrderedDict()
         self._model_path: str | None = None
@@ -221,33 +219,15 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
 
             note = note_tokens(command, _cached_tokenizer(str(runtime_config.get("personaplex_model_path", ""))))
             prompt_slots += len(note)
+        # No automatic sliding window: a call ends at max_model_len unless the client swaps the prompt (x.context),
+        # which rebuilds the request as voice + new prompt + replayed frames.
         replay = 0
-        key = (fence.session_id, fence.epoch)
         max_model_len = int(runtime_config.get("personaplex_max_model_len", 0) or 0)
         swap = self._plan_context_swap(command, runtime_config, first_append=first_append, seq=seq,
                                        extra=prompt_slots, max_model_len=max_model_len)
         if swap is not None:
-            runtime_config, replay, prompt_len = swap
+            runtime_config, replay, _ = swap
             prompt_slots = prefill_slot_count(runtime_config) + replay + prompt_slots
-        elif first_append or key not in self._prompt_lens:
-            prompt_len = prompt_slots
-        else:
-            replay, prompt_len = window_plan(
-                self._prompt_lens[key],
-                extra=prompt_slots,
-                prefill=prefill_slot_count(runtime_config),
-                live_frames=seq - 1,
-                max_model_len=max_model_len,
-                keep=WINDOW_KEEP_FRAMES if max_model_len else 0,
-            )
-            if replay:
-                prompt_slots = prefill_slot_count(runtime_config) + replay + prompt_slots
-                logger.info("PersonaPlex window rebuild session=%s seq=%s replay=%s prompt=%s",
-                            fence.session_id, seq, replay, prompt_len)
-        self._prompt_lens[key] = prompt_len
-        self._prompt_lens.move_to_end(key)
-        while len(self._prompt_lens) > 4096:
-            self._prompt_lens.popitem(last=False)
         # Only what the Stage 0 worker reads: the append identity and the PCM,
         # and the runtime config (voice, persona) for the first append's prefill.
         # The worker merges each update into the request's buffer.
@@ -279,7 +259,7 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         if swap is not None:
             duplex["personaplex_context"] = True
             # Stored on the session only once the stage accepts this append (runtime_patch_for_submitted_prompt),
-            # so later window rebuilds and epoch restarts keep the new prompt.
+            # so a later swap or an epoch restart starts from the new prompt.
             prompt["personaplex_runtime_patch"] = {
                 "personaplex_persona": runtime_config["personaplex_persona"],
                 "personaplex_prefill_slots": runtime_config["personaplex_prefill_slots"],
@@ -303,9 +283,9 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
             return None
         persona = persona_text(raw.get("instructions"))
         try:
-            want = int(raw.get("replay_frames", WINDOW_KEEP_FRAMES))  # type: ignore[arg-type]
+            want = int(raw.get("replay_frames", CONTEXT_REPLAY_FRAMES))  # type: ignore[arg-type]
         except (TypeError, ValueError):
-            want = WINDOW_KEEP_FRAMES
+            want = CONTEXT_REPLAY_FRAMES
         from vllm_omni.model_executor.models.personaplex.duplex.stage0 import HISTORY_FRAMES, personaplex_prefill_slots
 
         model_path = str(runtime_config.get("personaplex_model_path", ""))

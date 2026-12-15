@@ -157,26 +157,6 @@ def note_tokens(command: Mapping[str, object], encode: Callable[[str], list[int]
     return list(encode(text)) + [PAD] * pad
 
 
-def window_plan(prompt_len: int, *, extra: int, prefill: int, live_frames: int, max_model_len: int,
-                keep: int) -> tuple[int, int]:
-    """Plan one append on a session whose request holds ``prompt_len`` tokens.
-
-    ``extra`` is this append's own tokens (the frame plus any note). Returns
-    ``(replay_frames, new_prompt_len)``: replay 0 grows the prompt; replay > 0
-    rebuilds it as start prompt + the last ``replay_frames`` committed frames +
-    ``extra``, so a call never reaches ``max_model_len`` (NVIDIA's sliding window
-    with the prompt pinned, done in steps instead of every frame).
-    """
-    grown = prompt_len + extra
-    if keep <= 0 or grown + 1 <= max_model_len:  # +1: room for the step's sampled token
-        return 0, grown
-    replay = max(1, min(keep, live_frames))
-    rebuilt = prefill + replay + extra
-    if rebuilt + 1 > max_model_len:
-        raise ValueError(f"PersonaPlex window does not fit: prompt {prefill} + keep {replay} + {extra} > {max_model_len}")
-    return replay, rebuilt
-
-
 def parse_command(payload: object) -> Mapping[str, object] | None:
     command = payload.get("personaplex") if isinstance(payload, Mapping) else None
     return command if isinstance(command, Mapping) else None
@@ -218,10 +198,6 @@ if __name__ == "__main__":
     assert note_tokens({"note": "ab c", "note_pad": 2}, enc) == [102, 101, PAD, PAD]
     assert note_tokens({"note": "x", "note_tags": True}, enc) == [108, 101, 108]
     assert note_tokens({"say": "x"}, enc) == []
-    assert window_plan(100, extra=1, prefill=50, live_frames=50, max_model_len=200, keep=80) == (0, 101)
-    assert window_plan(198, extra=1, prefill=50, live_frames=148, max_model_len=200, keep=80) == (0, 199)
-    assert window_plan(199, extra=1, prefill=50, live_frames=149, max_model_len=200, keep=80) == (80, 131)
-    assert window_plan(199, extra=1, prefill=50, live_frames=149, max_model_len=200, keep=0) == (0, 200)  # off
     assert parse_command({"personaplex": {"hold": True}}) == {"hold": True}
     assert parse_command({"audio": "..."}) is None
     # line events
