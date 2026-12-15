@@ -73,6 +73,56 @@ FRAME_REPORT = os.environ.get("PERSONAPLEX_FRAME_REPORT", "1") != "0"
 _DEBUG_REPORTS = [int(os.environ.get("PERSONAPLEX_REPORT_DEBUG", "0") or 0)]
 
 
+class _StepTimer:
+    """Stage 0 GPU time per step (Mimi encode + temporal transformer + depformer), from CUDA events.
+
+    The same kind of number as native personaplex-server's ``step_ms`` (minus the Mimi decode, which runs in
+    Stage 1 here). Events are read back without a sync once complete; p50/p95/max over the last window is
+    logged every ``PERSONAPLEX_STEP_LOG_S`` seconds (default 30; 0 turns timing off).
+    """
+
+    def __init__(self):
+        import time as _time
+
+        self._time = _time
+        self.every = float(os.environ.get("PERSONAPLEX_STEP_LOG_S", "30") or 0)
+        self.pending: list = []
+        self.window: list[tuple[float, int]] = []
+        self.start = None
+        self.rows = 0
+        self.last_log = _time.monotonic()
+
+    def begin(self, rows: int) -> None:
+        if not self.every or not torch.cuda.is_available():
+            return
+        self.start = torch.cuda.Event(enable_timing=True)
+        self.start.record()
+        self.rows = rows
+
+    def end(self) -> None:
+        if self.start is None:
+            return
+        end = torch.cuda.Event(enable_timing=True)
+        end.record()
+        self.pending.append((self.start, end, self.rows))
+        self.start = None
+        done = [p for p in self.pending if p[1].query()]
+        self.pending = [p for p in self.pending if not p[1].query()]
+        for start, stop, rows in done:
+            self.window.append((start.elapsed_time(stop), rows))
+        now = self._time.monotonic()
+        if self.window and now - self.last_log >= self.every:
+            ms = sorted(m for m, _ in self.window)
+            pick = lambda q: ms[min(len(ms) - 1, int(round((len(ms) - 1) * q)))]  # noqa: E731
+            logger.info("PersonaPlex Stage 0 step_ms p50=%.1f p95=%.1f max=%.1f steps=%d mean_rows=%.1f",
+                        pick(0.5), pick(0.95), ms[-1], len(ms), sum(r for _, r in self.window) / len(self.window))
+            self.window = []
+            self.last_log = now
+
+
+_STEP_TIMER = _StepTimer()
+
+
 def serving_depformer_config(config: PersonaPlexDepformerConfig, session_mode: str) -> PersonaPlexDepformerConfig:
     """The depformer config a talker serving ``session_mode`` builds.
 
@@ -584,6 +634,7 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         del device
         # compute_logits maps its rows back to sessions through this order.
         self._step_req_ids = list(req_ids)
+        _STEP_TIMER.begin(len(req_ids))
         appends: list[dict[str, Any]] = []
         live: list[tuple[int, str, dict[str, Any]]] = []
         for index, req_id in enumerate(req_ids):
@@ -714,7 +765,9 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         if graphs is not None:
             # Teacher-forcing gather, depformer and frame-state commit in one
             # replay.
-            return self._with_frame_report(req_ids, text_token, graphs.run(req_ids, text_token, hidden))
+            out = self._with_frame_report(req_ids, text_token, graphs.run(req_ids, text_token, hidden))
+            _STEP_TIMER.end()
+            return out
         runtime = self._duplex_stage0_runtime()
         audio_tokens, audio_provided = runtime.depformer_teacher_forcing(req_ids)
         codes = self.depformer(
@@ -728,7 +781,9 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         # The codes stay on the device: the runner moves the whole batch to the
         # host with one non-blocking copy and waits for it only where it reads
         # them.
-        return self._with_frame_report(req_ids, text_token, codes)
+        out = self._with_frame_report(req_ids, text_token, codes)
+        _STEP_TIMER.end()
+        return out
 
     # ---- NVIDIA-style pinned attention (PERSONAPLEX_PIN=1, personaplex_pinned_ring.py) ----
 
