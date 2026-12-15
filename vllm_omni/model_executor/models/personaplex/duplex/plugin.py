@@ -297,6 +297,12 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
             slots = personaplex_prefill_slots(model_path, voice, persona)
             self._prefill_slots[cache_key] = slots
         replay = max(1, min(want, seq - 1, HISTORY_FRAMES - 2))
+        from vllm_omni.model_executor.models.personaplex.personaplex_pinned_ring import pin_settings
+
+        pin = pin_settings()
+        if pin is not None:
+            # The rebuilt prompt is written in one chunk: keep it inside the pinned ring so it does not wrap.
+            replay = max(1, min(replay, pin["context"] - slots - extra - 1))
         if max_model_len:
             replay = max(1, min(replay, max_model_len - slots - extra - 1))
             if slots + replay + extra + 1 > max_model_len:

@@ -753,6 +753,10 @@ class PersonaPlexStage0DuplexRuntime:
             self.request_sessions.pop(request_id, None)
         if state.slot is not None:
             self._shared_codec().reset_slot(state.slot)
+            from vllm_omni.model_executor.models.personaplex import personaplex_pinned_ring
+
+            if personaplex_pinned_ring.ACTIVE is not None:
+                personaplex_pinned_ring.ACTIVE.release(state.slot)
             self._free_slots.append(state.slot)
             state.slot = None
 

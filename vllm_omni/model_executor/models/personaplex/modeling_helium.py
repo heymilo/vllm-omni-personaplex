@@ -25,6 +25,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.logger import init_logger
+
+from vllm_omni.model_executor.models.personaplex import personaplex_pinned_ring
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
@@ -40,6 +43,8 @@ from vllm_omni.model_executor.models.personaplex.configuration_helium import (
 
 __all__ = ["HeliumModel"]
 
+
+logger = init_logger(__name__)
 
 class HeliumRMSNorm(RMSNorm):
     """Moshi-compatible RMSNorm.
@@ -104,7 +109,19 @@ class HeliumMLP(nn.Module):
         return x
 
 
+def _layer_index(prefix: str) -> int:
+    parts = prefix.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part == "layers" and parts[i + 1].isdigit():
+            return int(parts[i + 1])
+    return -1
+
+
 def _get_helium_rope(config: HeliumConfig):
+    if not getattr(_get_helium_rope, "_logged", False):
+        _get_helium_rope._logged = True
+        logger.info("Helium RoPE table: max_position=%s, attention window=%s",
+                    config.max_position_embeddings, config.sliding_window)
     rope_kwargs = {
         "head_size": config.head_dim,
         "max_position": config.max_position_embeddings,
@@ -171,6 +188,8 @@ class HeliumAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         self.rotary_emb = _get_helium_rope(config)
+        # Layer index, for NVIDIA-style pinned attention (personaplex_pinned_ring.ACTIVE).
+        self.layer_idx = _layer_index(prefix)
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -191,7 +210,12 @@ class HeliumAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q, k, v)
+        pinned = personaplex_pinned_ring.ACTIVE
+        if pinned is not None and pinned.plan is not None:
+            # Stage 0 with PERSONAPLEX_PIN=1: moshi's pinned ring KV instead of vLLM's paged KV.
+            attn_output = pinned.attend(self.layer_idx, q, k, v)
+        else:
+            attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 

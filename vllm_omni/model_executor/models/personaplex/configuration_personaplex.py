@@ -24,6 +24,7 @@ authoritative.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
@@ -251,6 +252,14 @@ class PersonaPlexConfig(PretrainedConfig):
             logger.info("mimi_config is None. Initializing Mimi codec config with default values")
 
         self.temporal_config = self._coerce(temporal_config, HeliumConfig)
+        # Deploy-time overrides for the temporal transformer (the checkpoint's config.json carries none):
+        # PERSONAPLEX_TEMPORAL_MAX_POSITIONS sizes the RoPE table (and vLLM's derived max_model_len), so a call can run
+        # past 3000 frames; PERSONAPLEX_TEMPORAL_WINDOW is the attention window in frames (stock 3000, NVIDIA's 2048).
+        for env, attr in (("PERSONAPLEX_TEMPORAL_MAX_POSITIONS", "max_position_embeddings"),
+                          ("PERSONAPLEX_TEMPORAL_WINDOW", "sliding_window")):
+            raw = os.environ.get(env)
+            if raw:
+                setattr(self.temporal_config, attr, int(raw))
         self.depformer_config = self._coerce(depformer_config, PersonaPlexDepformerConfig)
         self.mimi_config = self._coerce(mimi_config, PersonaPlexMimiConfig)
 

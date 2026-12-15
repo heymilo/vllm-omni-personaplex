@@ -51,6 +51,7 @@ from vllm_omni.model_executor.models.personaplex.configuration_personaplex impor
     PersonaPlexConfig,
     PersonaPlexDepformerConfig,
 )
+from vllm_omni.model_executor.models.personaplex import personaplex_pinned_ring
 from vllm_omni.model_executor.models.personaplex.modeling_helium import HeliumModel
 from vllm_omni.model_executor.models.personaplex.personaplex_depformer import (
     PersonaPlexDepformer,
@@ -597,9 +598,14 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
                 appends.append(duplex)
                 live.append((index, req_id, duplex))
         if not appends:
+            if personaplex_pinned_ring.ACTIVE is not None:
+                personaplex_pinned_ring.ACTIVE.begin_step([])
             return set()
         runtime = self._duplex_stage0_runtime()
         runtime.encode_appends(appends)
+        # After encode_appends: a call's first append creates its session state (and slot) there.
+        self._plan_pinned_step(req_ids, model_intermediate_buffer, token_offsets, num_scheduled_tokens,
+                               num_computed_tokens)
         if (
             input_ids is None
             or inputs_embeds is None
@@ -698,6 +704,8 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
             raise ValueError(f"PersonaPlex depformer request ids do not match batch: {len(req_ids)} != {bsz}")
         text_token = input_ids.reshape(bsz).to(torch.long)
         hidden = hidden_states.reshape(bsz, 1, -1).to(self._dtype)
+        if personaplex_pinned_ring.ACTIVE is not None:
+            personaplex_pinned_ring.ACTIVE.end_step()
         steer_runtime = getattr(self, "_personaplex_duplex_stage0_runtime", None)
         if steer_runtime is not None and steer_runtime.any_steering(req_ids):
             # Host sync only while a session is steered: the line advances on the chosen token.
@@ -721,6 +729,51 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         # host with one non-blocking copy and waits for it only where it reads
         # them.
         return self._with_frame_report(req_ids, text_token, codes)
+
+    # ---- NVIDIA-style pinned attention (PERSONAPLEX_PIN=1, personaplex_pinned_ring.py) ----
+
+    def _pinned_attention(self):
+        pinned = personaplex_pinned_ring.ACTIVE
+        if pinned is not None:
+            return pinned
+        settings = personaplex_pinned_ring.pin_settings()
+        if settings is None:
+            return None
+        cfg = self.config.temporal_config if hasattr(self.config, "temporal_config") else self.config
+        device = next(self.parameters()).device
+        personaplex_pinned_ring.ACTIVE = personaplex_pinned_ring.PinnedAttention(
+            num_layers=cfg.num_hidden_layers, num_heads=cfg.num_attention_heads,
+            head_dim=getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads), settings=settings,
+            max_period=float(getattr(cfg, "rope_theta", 10_000.0)), device=device, dtype=self._dtype)
+        return personaplex_pinned_ring.ACTIVE
+
+    def _plan_pinned_step(self, req_ids, buffers, token_offsets, num_scheduled_tokens, num_computed_tokens) -> None:
+        pinned = self._pinned_attention()
+        if pinned is None:
+            return
+        if token_offsets is None or num_scheduled_tokens is None or num_computed_tokens is None:
+            logger.warning("PersonaPlex pinned attention needs token offsets/counts from the runner; step unpinned")
+            pinned.plan = None
+            return
+        runtime = self._duplex_stage0_runtime()
+        segments = []
+        for index, req_id in enumerate(req_ids):
+            info = buffers.get(req_id) if isinstance(buffers, dict) else None
+            duplex = info.get("duplex") if isinstance(info, dict) else None
+            if not isinstance(duplex, dict) and isinstance(info, dict):
+                extra = info.get("additional_information")
+                duplex = extra.get("duplex") if isinstance(extra, dict) else None
+            slot, pin = -1, 0
+            if isinstance(duplex, dict):
+                state = runtime.sessions.get((duplex.get("session_id"), duplex.get("epoch")))
+                if state is not None:
+                    slot = int(state.slot)
+                config = duplex.get("runtime_config")
+                if isinstance(config, dict):
+                    pin = int(config.get("personaplex_prefill_slots", 0) or 0)
+            segments.append((slot, int(token_offsets[index]), int(num_scheduled_tokens[index]),
+                             int(num_computed_tokens[index]), pin))
+        pinned.begin_step(segments)
 
     def _with_frame_report(self, req_ids: list[str], text_token: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
         """Append each row's frame report (text token, frame, steering/context events) after the 8 codebooks.
