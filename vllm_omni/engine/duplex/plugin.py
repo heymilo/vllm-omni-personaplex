@@ -606,6 +606,23 @@ class DuplexModelPlugin(ABC):
         del stage_id, output, context
         return False
 
+    def client_events(
+        self,
+        *,
+        stage_id: int,
+        output: object,
+        context: object,
+    ) -> list[dict[str, object]] | None:
+        """Model-specific events to send to the client for this stage output, or None (the default).
+
+        Called on the session's mailbox for outputs that reach it (see ``project_intermediate_output``). Events go
+        out as-is (unknown types reach the wire as ``duplex.<type>``), with the session epoch added. A non-None
+        result for an intermediate stage without a decision ends handling there: the output is still forwarded to
+        the next stage but not projected as audio/text.
+        """
+        del stage_id, output, context
+        return None
+
     def user_transcript(
         self,
         *,

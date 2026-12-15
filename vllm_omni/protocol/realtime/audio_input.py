@@ -68,6 +68,8 @@ REALTIME_INPUT_HINT_KEYS = (
     "force_listen",
     "text",
     "transcript",
+    # PersonaPlex steering commands (say / cancel / hold), read by its Stage 0 runtime.
+    "personaplex",
 )
 
 

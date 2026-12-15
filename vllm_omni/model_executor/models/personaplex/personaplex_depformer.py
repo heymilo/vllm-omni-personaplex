@@ -38,6 +38,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -54,6 +56,21 @@ _ZERO_IDX = -1
 # A builder takes the source state dict and returns the tensor for one target
 # param, or None when the source lacks it.
 _Builder = Callable[[dict], "torch.Tensor | None"]
+
+
+# Deploy-wide audio sampling (Moshi's defaults are 0.8 / 250). 0 keeps the greedy argmax.
+AUDIO_TEMPERATURE = float(os.environ.get("PERSONAPLEX_AUDIO_TEMPERATURE", "0"))
+AUDIO_TOP_K = int(os.environ.get("PERSONAPLEX_AUDIO_TOP_K", "250"))
+
+
+def _sample_codes(logits: torch.Tensor) -> torch.Tensor:
+    """Top-k sampling via the Gumbel-max trick: no host sync, so it can run inside a CUDA graph."""
+    if AUDIO_TEMPERATURE <= 0:
+        return logits.argmax(dim=-1)  # greedy [B]; the exact fp32 upcast gives the same index
+    values, indices = logits.float().topk(min(AUDIO_TOP_K, logits.shape[-1]), dim=-1)
+    gumbel = -torch.log(-torch.log(torch.rand_like(values).clamp_(1e-10, 1.0)))
+    choice = (values / AUDIO_TEMPERATURE + gumbel).argmax(dim=-1, keepdim=True)
+    return indices.gather(-1, choice).squeeze(-1)
 
 
 def _rms_norm_f32(x: torch.Tensor, alpha: torch.Tensor, eps: float) -> torch.Tensor:
@@ -243,14 +260,15 @@ class PersonaPlexDepformer(nn.Module):
             for li, layer in enumerate(self.layers):
                 x = layer(x, step, kv[li])
             logits = self.linears[step](x).squeeze(1)  # [B, card]
-            sampled = logits.argmax(dim=-1)  # greedy [B]; the exact fp32 upcast gives the same index
-            codes.append(sampled)
+            sampled = _sample_codes(logits)
             if return_logits:
                 logits_all.append(logits.float())
             if audio_provided is not None and audio_tokens is not None:
                 prev = torch.where(audio_provided[:, step], audio_tokens[:, step], sampled)
             else:
                 prev = sampled
+            # The effective code, as Moshi emits it: a forced (held) frame is heard as silence.
+            codes.append(prev)
         stacked = torch.stack(codes, dim=1)  # [B, steps]
         if return_logits:
             return stacked, torch.stack(logits_all, dim=1)  # [B, steps, card]

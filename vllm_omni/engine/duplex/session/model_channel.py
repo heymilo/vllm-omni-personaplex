@@ -767,6 +767,14 @@ class ModelChannel:
         session.touch_lease(DuplexLeaseActivity.MODEL_OUTPUT)
         if self._ctx.plugin.data_plane.is_terminal(item.request_id):
             return None
+        side_events = self._ctx.plugin.client_events(
+            stage_id=item.stage_id, output=item.output, context=item.context
+        )
+        if side_events is not None:
+            for event in side_events:
+                self._out.emit({**event, "epoch": expected_epoch})
+            if item.stage_id < item.context.final_stage_id and item.decision is None:
+                return None
         if self._out.auto_responds():
             active_request_id = session.active_request_id
             if active_request_id is not None and active_request_id != item.request_id:

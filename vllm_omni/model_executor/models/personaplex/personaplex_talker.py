@@ -29,6 +29,8 @@ encode of the input WAV (built in ``preprocess``); live duplex is Phase 2.
 
 from __future__ import annotations
 
+import os
+
 import copy
 from collections.abc import Iterable
 from typing import Any
@@ -65,6 +67,9 @@ from vllm_omni.utils.device_copy import index_to_device
 __all__ = ["PersonaPlexTalkerForConditionalGeneration", "serving_depformer_config"]
 
 logger = init_logger(__name__)
+#: Per-frame reports (text token, steering events) for the client; see duplex/report.py.
+FRAME_REPORT = os.environ.get("PERSONAPLEX_FRAME_REPORT", "1") != "0"
+_DEBUG_REPORTS = [int(os.environ.get("PERSONAPLEX_REPORT_DEBUG", "0") or 0)]
 
 
 def serving_depformer_config(config: PersonaPlexDepformerConfig, session_mode: str) -> PersonaPlexDepformerConfig:
@@ -91,6 +96,10 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
     non-generate model. Qwen3-TTS's talker is plain ``nn.Module`` for the same
     reason; PersonaPlex does not need pipeline parallelism.
     """
+
+    # The payload partition keeps ``codes.*`` for Stage 1 only. Also send the codes (with their frame-report
+    # columns) to the frontend, where the duplex plugin turns the reports into client events (duplex/report.py).
+    omni_client_multimodal_output_keys: tuple[str, ...] = ("codes.audio",) if FRAME_REPORT else ()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -203,7 +212,36 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
             b, s, h = hidden_states.shape
             logits = self.logits_processor(self.lm_head, hidden_states.reshape(b * s, h))
             return None if logits is None else logits.reshape(b, s, -1)
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        return self._apply_steering(logits)
+
+    def _apply_steering(self, logits: torch.Tensor | None) -> torch.Tensor | None:
+        """Restrict each steered row's text logits to its allowed tokens (forced lines, holds).
+
+        Rows follow the order of the step's requests, recorded in ``preprocess_batch``.
+        """
+        runtime = getattr(self, "_personaplex_duplex_stage0_runtime", None)
+        req_ids = getattr(self, "_step_req_ids", None)
+        if logits is None or runtime is None or not req_ids:
+            return logits
+        if not runtime.any_steering(req_ids):
+            return logits
+        if logits.shape[0] != len(req_ids):
+            logger.warning("PersonaPlex steering skipped: %d logits rows for %d requests", logits.shape[0], len(req_ids))
+            return logits
+        rows: list[int] = []
+        tokens: list[int] = []
+        for row, constraint in enumerate(runtime.text_constraints(req_ids)):
+            if constraint is not None:
+                rows.extend([row] * len(constraint.allowed))
+                tokens.extend(constraint.allowed)
+        steered = sorted(set(rows))
+        mask = torch.full((len(steered), logits.shape[1]), float("-inf"), device=logits.device, dtype=logits.dtype)
+        local = {row: i for i, row in enumerate(steered)}
+        mask[[local[r] for r in rows], tokens] = 0.0
+        index = torch.tensor(steered, device=logits.device)
+        logits[index] = logits[index] + mask
+        return logits
 
     def make_omni_output(self, model_outputs: torch.Tensor | OmniOutput, **kwargs: Any) -> OmniOutput:
         if isinstance(model_outputs, OmniOutput):
@@ -543,6 +581,8 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         unusual still go through ``preprocess``.
         """
         del device
+        # compute_logits maps its rows back to sessions through this order.
+        self._step_req_ids = list(req_ids)
         appends: list[dict[str, Any]] = []
         live: list[tuple[int, str, dict[str, Any]]] = []
         for index, req_id in enumerate(req_ids):
@@ -658,11 +698,15 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
             raise ValueError(f"PersonaPlex depformer request ids do not match batch: {len(req_ids)} != {bsz}")
         text_token = input_ids.reshape(bsz).to(torch.long)
         hidden = hidden_states.reshape(bsz, 1, -1).to(self._dtype)
+        steer_runtime = getattr(self, "_personaplex_duplex_stage0_runtime", None)
+        if steer_runtime is not None and steer_runtime.any_steering(req_ids):
+            # Host sync only while a session is steered: the line advances on the chosen token.
+            steer_runtime.advance_steering(req_ids, text_token.tolist())
         graphs = getattr(self, "_depformer_graphs", None)
         if graphs is not None:
             # Teacher-forcing gather, depformer and frame-state commit in one
             # replay.
-            return graphs.run(req_ids, text_token, hidden)
+            return self._with_frame_report(req_ids, text_token, graphs.run(req_ids, text_token, hidden))
         runtime = self._duplex_stage0_runtime()
         audio_tokens, audio_provided = runtime.depformer_teacher_forcing(req_ids)
         codes = self.depformer(
@@ -676,7 +720,24 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         # The codes stay on the device: the runner moves the whole batch to the
         # host with one non-blocking copy and waits for it only where it reads
         # them.
-        return codes
+        return self._with_frame_report(req_ids, text_token, codes)
+
+    def _with_frame_report(self, req_ids: list[str], text_token: torch.Tensor, codes: torch.Tensor) -> torch.Tensor:
+        """Append each row's frame report (text token, frame, steering/context events) after the 8 codebooks.
+
+        Stage 1 reads only the first 8 columns; the frontend plugin decodes the rest into client events
+        (``duplex/report.py``). ``PERSONAPLEX_FRAME_REPORT=0`` turns it off.
+        """
+        if not FRAME_REPORT:
+            return codes
+        runtime = getattr(self, "_personaplex_duplex_stage0_runtime", None)
+        if runtime is None:
+            return codes
+        out = torch.cat([codes, runtime.frame_report(req_ids, text_token)], dim=1)
+        if _DEBUG_REPORTS[0] > 0:
+            _DEBUG_REPORTS[0] -= 1
+            logger.info("PersonaPlex report debug (stage 0): codes %s -> %s", tuple(codes.shape), tuple(out.shape))
+        return out
 
     # ------------------------------------------------------------------
     # Weight loading

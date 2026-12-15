@@ -1421,6 +1421,9 @@ class DuplexSessionRunner:
             payload["sample_rate_hz"] = sample_rate_hz
         if video_frames:
             payload["video_frames"] = video_frames
+        if isinstance(event.get("personaplex"), dict):
+            # Model steering command (PersonaPlex say/hold/note), read by its plugin and Stage 0 runtime.
+            payload["personaplex"] = event["personaplex"]
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )

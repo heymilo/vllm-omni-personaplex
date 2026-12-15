@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tarfile
 from collections import OrderedDict
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vllm.logger import init_logger
 
 from vllm_omni.model_executor.common.audio.pcm import check_pcm_f32le_finite
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
@@ -21,6 +23,12 @@ from vllm_omni.model_executor.models.personaplex.duplex.config import (
     DEFAULT_VOICE,
     FRAME_SIZE,
     SAMPLE_RATE,
+)
+from vllm_omni.model_executor.models.personaplex.duplex.report import encode_row
+from vllm_omni.model_executor.models.personaplex.duplex.steering import (
+    SessionSteering,
+    TextConstraint,
+    parse_command,
 )
 from vllm_omni.model_executor.models.personaplex.duplex.policy import (
     AUDIO_SILENCE_FRAME_CNT,
@@ -33,7 +41,10 @@ from vllm_omni.model_executor.models.personaplex.duplex.policy import (
 _FRAME_SAMPLES = FRAME_SIZE
 # Per-runtime LRU sizes of the first-append caches: device voice embeddings per
 # voice, and complete voice + persona prefill embeddings per (voice, persona).
+logger = init_logger(__name__)
 _VOICE_EMBEDDINGS_CACHE_SIZE = 16
+# Frames of history kept per session for sliding-window rebuilds (see plugin.window_plan).
+HISTORY_FRAMES = int(os.environ.get("PERSONAPLEX_HISTORY_FRAMES", "2048"))
 _PREFILL_EMBEDS_CACHE_SIZE = 64
 
 
@@ -77,6 +88,11 @@ class PersonaPlexStage0SessionState:
     live_identity: tuple[int, int] | None = None
     live_embed: tuple[Any, int] | None = None
     live_prepared: tuple[Any, ...] | None = None
+    steering: SessionSteering = field(default_factory=SessionSteering)
+    note_frames: int = 0
+    rebuilds: int = 0
+    # Prefill slots of a prompt swap that took effect on the prepared frame; reported once with its sample.
+    context_report: int = 0
     _prepared: PersonaPlexStage0PreparedAppend | None = None
 
     @property
@@ -311,6 +327,12 @@ class PersonaPlexStage0DuplexRuntime:
             if identity != state.encoded_identity:
                 new_frames.append((state, identity))
                 payloads.append(duplex.get("payload"))
+                # Once per frame, before this frame's text is sampled.
+                command = parse_command(duplex.get("payload"))
+                if command is not None:
+                    state.steering.apply(command, self._load_tokenizer(), frame=seq - 1)
+                    logger.info("PersonaPlex steering session=%s seq=%s %s -> pending=%d hold=%s",
+                                session_id, seq, sorted(command), len(state.steering.pending), state.steering.hold)
         if new_frames:
             self._encode_rows(new_frames, self._decode_pcm_rows(payloads))
         unbuilt = [row for row in rows if row[0].live_identity != row[1]]
@@ -407,6 +429,13 @@ class PersonaPlexStage0DuplexRuntime:
 
         if state.encoded_identity != identity:
             self._encode_rows([(state, identity)], self._decode_pcm_rows([duplex.get("payload")]))
+        note = duplex.get("personaplex_note") if state.last_seq > 0 else None
+        if note:
+            # After the note's frames, the live frame reads them like it reads the
+            # start prompt: PAD text and a silent agent frame.
+            self._last_text[state.slot].fill_(ZERO_TEXT_TOKEN)
+            self._last_agent[state.slot] = self._silence
+            state.live_identity = None
         if state.live_identity != identity:
             self._build_live_rows([(state, identity)])
         live_embed = _row(state.live_embed)
@@ -416,8 +445,33 @@ class PersonaPlexStage0DuplexRuntime:
         runtime_config = duplex.get("runtime_config")
         runtime_config = dict(runtime_config) if isinstance(runtime_config, dict) else {}
         first_append = state.last_seq == 0
+        rebuild = int(duplex.get("personaplex_rebuild") or 0) if not first_append else 0
         device, dtype = self._model_device_dtype()
-        if first_append:
+        if rebuild or (note and not first_append):
+            # Window rebuild (the scheduler replaced this request's prompt) and/or a note:
+            # start prompt + the last frames replayed + note frames + this frame.
+            parts = []
+            if rebuild:
+                voice = runtime_config.get("personaplex_voice_prompt", DEFAULT_VOICE)
+                persona = runtime_config.get("personaplex_persona", "")
+                prefill_embeds = self._prefill_embeds(str(voice), str(persona), device, dtype)
+                state.prefill_slots = int(prefill_embeds.shape[0])
+                parts += [prefill_embeds, self._replay_embeds(state.slot, rebuild).to(dtype=dtype)]
+                state.rebuilds += 1
+                if duplex.get("personaplex_context"):
+                    state.context_report = state.prefill_slots
+                    logger.info("PersonaPlex context swap session=%s seq=%s prefill=%s replay=%s",
+                                session_id, seq, state.prefill_slots, rebuild)
+            if note:
+                note_ids = torch.tensor(note, dtype=torch.long, device=device)
+                parts.append(
+                    self.stage_model._build_prefill_embed(
+                        note_ids, 0, len(note), device, silence=self._silence, user_sine=self._sine
+                    ).to(dtype=dtype)
+                )
+                state.note_frames += len(note)
+            full_embeds = torch.cat([*parts, live_embed.to(dtype=dtype)], dim=0)
+        elif first_append:
             voice = runtime_config.get("personaplex_voice_prompt", DEFAULT_VOICE)
             persona = runtime_config.get("personaplex_persona", "")
             if not isinstance(voice, str) or not voice:
@@ -466,6 +520,90 @@ class PersonaPlexStage0DuplexRuntime:
             zeros = torch.zeros((size,), dtype=torch.long, device=device)
             self._zero_ids = zeros
         return zeros[:length]
+
+    def _replay_embeds(self, slot: int, frames: int):
+        """Frame inputs that replay the last ``frames`` committed frames of ``slot``.
+
+        Step ``t`` reads frame ``t - 1`` (text, agent, user cb0) and frame ``t - 2``
+        (user cb1..7), as a live frame does; frames before the window read the
+        start-prompt defaults.
+        """
+        import torch
+
+        count = int(self._hist_count[slot].item())
+        if frames > count or frames > HISTORY_FRAMES - 2:
+            raise ValueError(f"PersonaPlex rebuild wants {frames} frames, has {count} (ring {HISTORY_FRAMES})")
+        steps = torch.arange(count - frames, count, device=self._slot_device)
+
+        def at(buffer, back, default):
+            index = steps - back
+            values = buffer[slot, index.clamp(min=0) % HISTORY_FRAMES]
+            keep = (index >= 0).reshape(-1, *([1] * (values.dim() - 1)))
+            return torch.where(keep, values, default)
+
+        pad = torch.tensor(ZERO_TEXT_TOKEN, device=self._slot_device)
+        return self.stage_model._build_frame_embeds(
+            at(self._hist_text, 1, pad),
+            at(self._hist_agent, 1, self._silence),
+            user_d0=at(self._hist_user, 1, self._sine),
+            user_d1=at(self._hist_user, 2, self._sine),
+        )
+
+    def _steering_of(self, request_id: str) -> SessionSteering | None:
+        if request_id in self._stale_requests:
+            return None
+        key = self.request_sessions.get(request_id)
+        state = self.sessions.get(key) if key is not None else None
+        return state.steering if state is not None else None
+
+    def any_steering(self, request_ids: list[str]) -> bool:
+        return any((s := self._steering_of(r)) is not None and s.active for r in request_ids)
+
+    def text_constraints(self, request_ids: list[str]) -> list[TextConstraint | None]:
+        """The next text token's allowed set per row; None leaves the row free."""
+        out: list[TextConstraint | None] = []
+        for request_id in request_ids:
+            steering = self._steering_of(request_id)
+            out.append(steering.constraint() if steering is not None else None)
+        return out
+
+    def advance_steering(self, request_ids: list[str], text_tokens: list[int]) -> None:
+        for request_id, token in zip(request_ids, text_tokens, strict=True):
+            steering = self._steering_of(request_id)
+            if steering is not None:
+                steering.advance(int(token), self._frame_of(request_id))
+
+    def frame_report(self, request_ids: list[str], text_tokens: Any) -> Any:
+        """``[B, REPORT_COLS]`` long tensor on the device: each row's frame report (see ``report.py``).
+
+        Host values (frame, line events, context swap) are built from session state without a device sync; the
+        sampled text token is copied in on the device.
+        """
+        import torch
+
+        rows = []
+        for request_id in request_ids:
+            key = self.request_sessions.get(request_id)
+            state = self.sessions.get(key) if key is not None and request_id not in self._stale_requests else None
+            if state is None:
+                rows.append(encode_row(-1, (), 0))
+                continue
+            events = state.steering.drain_events()
+            if events or state.context_report:
+                logger.info("PersonaPlex report events request=%s %s context=%s", request_id, events, state.context_report)
+            rows.append(encode_row(self._frame_of(request_id), events, state.context_report))
+            state.context_report = 0
+        report = torch.tensor(rows, dtype=torch.long).to(device=text_tokens.device, non_blocking=True)
+        report[:, 1] = text_tokens.reshape(-1).to(torch.long)
+        return report
+
+    def _frame_of(self, request_id: str) -> int:
+        """The live frame index of ``request_id``'s prepared append (append seq 1 is frame 0); -1 if unknown."""
+        key = self.request_sessions.get(request_id)
+        state = self.sessions.get(key) if key is not None else None
+        if state is None or state.prepared_identity is None:
+            return -1
+        return int(state.prepared_identity[1]) - 1
 
     def depformer_teacher_forcing(self, request_ids: list[str]) -> tuple[Any, Any]:
         """``[B, 16]`` depformer teacher-forcing tokens and mask for the prepared frames.
@@ -529,8 +667,13 @@ class PersonaPlexStage0DuplexRuntime:
         """
         import torch
 
-        self._last_agent[slots] = torch.where(provided[:, :8], tokens[:, :8], agent_codes[:, :8])
+        effective = torch.where(provided[:, :8], tokens[:, :8], agent_codes[:, :8])
+        self._last_agent[slots] = effective
         self._last_text[slots] = text_tokens
+        position = self._hist_count[slots] % HISTORY_FRAMES
+        self._hist_text[slots, position] = text_tokens
+        self._hist_agent[slots, position] = effective
+        self._hist_count[slots] += 1
 
     def _prepared_state(self, request_id: str) -> PersonaPlexStage0SessionState:
         key = self.request_sessions.get(request_id)
@@ -675,6 +818,7 @@ class PersonaPlexStage0DuplexRuntime:
             keep = self._upload(torch.tensor(fresh, dtype=torch.bool))[:, None, None]
             older = torch.where(keep, history[:, :2], history[:, 1:])
         self._user_history[slots] = torch.cat([codes[:, None], older], dim=1)
+        self._hist_user[slots, self._hist_count[slots] % HISTORY_FRAMES] = codes
         for row, ((state, identity), is_fresh) in enumerate(zip(rows, fresh, strict=True)):
             state.encoded_frame = (codes, row)
             state.encoded_identity = identity
@@ -711,6 +855,9 @@ class PersonaPlexStage0DuplexRuntime:
             self._teacher_provided[slots] = self._upload(torch.from_numpy(provided))
         else:
             self._teacher_provided[slots] = self._live_provided.expand(len(rows), -1)
+        held = [state.slot for state, _ in rows if state.steering.hold]
+        if held:
+            self._teacher_provided[self._index(held), :8] = True
         self._live_embeds = embeds
         for row, (state, identity) in enumerate(rows):
             state.live_embed = (embeds, row)
@@ -733,6 +880,11 @@ class PersonaPlexStage0DuplexRuntime:
         self._teacher_tokens = self._silence.repeat(rows, 2)
         self._teacher_provided = torch.zeros((rows, 16), dtype=torch.bool, device=device)
         self._live_provided = torch.tensor([False] * 8 + [True] * 8, dtype=torch.bool, device=device)
+        # Per-slot ring of committed frames (text, effective agent, user), for window rebuilds.
+        self._hist_text = torch.full((rows, HISTORY_FRAMES), ZERO_TEXT_TOKEN, dtype=torch.long, device=device)
+        self._hist_agent = self._silence.repeat(rows, HISTORY_FRAMES, 1)
+        self._hist_user = self._sine.repeat(rows, HISTORY_FRAMES, 1)
+        self._hist_count = torch.zeros((rows,), dtype=torch.long, device=device)
         self._slot_device = device
         return device
 
@@ -741,6 +893,7 @@ class PersonaPlexStage0DuplexRuntime:
         self._last_text[slot].fill_(ZERO_TEXT_TOKEN)
         self._last_agent[slot] = self._silence
         self._user_history[slot] = self._sine
+        self._hist_count[slot] = 0
 
     def _index(self, values: list[int]):
         import torch
